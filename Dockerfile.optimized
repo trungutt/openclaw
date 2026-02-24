@@ -1,0 +1,118 @@
+# Multi-stage build optimization
+# Stage 1: Builder
+FROM node:22-bookworm@sha256:cd7bcd2e7a1e6f72052feb023c7f6b722205d3fcab7bbcbd2d1bfdab10b1e935 AS builder
+
+# Install build dependencies early
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt,sharing=locked \
+    apt-get update && \
+    apt-get install -y --no-install-recommends \
+      curl && \
+    rm -rf /var/lib/apt/lists/*
+
+# Install Bun (required for build scripts)
+RUN curl -fsSL https://bun.sh/install | bash
+ENV PATH="/root/.bun/bin:${PATH}"
+
+RUN corepack enable
+
+WORKDIR /app
+RUN chown node:node /app
+
+# Build args
+ARG OPENCLAW_DOCKER_APT_PACKAGES=""
+
+# Install optional APT packages (e.g., for browser support)
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt,sharing=locked \
+    if [ -n "$OPENCLAW_DOCKER_APT_PACKAGES" ]; then \
+      apt-get update && \
+      DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends $OPENCLAW_DOCKER_APT_PACKAGES && \
+      rm -rf /var/lib/apt/lists/*; \
+    fi
+
+# Copy dependency files (these change infrequently)
+COPY --chown=node:node package.json pnpm-lock.yaml pnpm-workspace.yaml .npmrc ./
+
+# Copy workspace configs (these change infrequently)
+COPY --chown=node:node ui/package.json ./ui/package.json
+COPY --chown=node:node patches ./patches
+COPY --chown=node:node scripts ./scripts
+
+USER node
+
+# Install dependencies with pnpm cache mount
+RUN --mount=type=cache,target=/home/node/.pnpm-store,sharing=locked \
+    pnpm install --frozen-lockfile
+
+# Optionally install Chromium and Xvfb for browser automation
+# Build with: docker build --build-arg OPENCLAW_INSTALL_BROWSER=1 .
+# Adds ~300MB but eliminates the 60-90s Playwright install on every container start
+USER root
+ARG OPENCLAW_INSTALL_BROWSER=""
+RUN if [ -n "$OPENCLAW_INSTALL_BROWSER" ]; then \
+      apt-get update && \
+      DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends xvfb && \
+      mkdir -p /home/node/.cache/ms-playwright && \
+      PLAYWRIGHT_BROWSERS_PATH=/home/node/.cache/ms-playwright \
+      node /app/node_modules/playwright-core/cli.js install --with-deps chromium && \
+      chown -R node:node /home/node/.cache/ms-playwright && \
+      rm -rf /var/lib/apt/lists/*; \
+    fi
+
+USER node
+
+# Copy source code (this changes frequently, so it comes last)
+COPY --chown=node:node . .
+
+# Build application
+RUN pnpm build
+
+# Force pnpm for UI build (Bun may fail on ARM/Synology architectures)
+ENV OPENCLAW_PREFER_PNPM=1
+RUN pnpm ui:build
+
+# Stage 2: Runtime (optional - for ultra-lean images)
+# Uncomment the section below for a smaller runtime image (~400MB vs ~1.2GB)
+# Trade-off: Longer build time, significantly smaller container image
+#
+# FROM node:22-bookworm@sha256:cd7bcd2e7a1e6f72052feb023c7f6b722205d3fcab7bbcbd2d1bfdab10b1e935
+# 
+# WORKDIR /app
+# RUN chown node:node /app
+# 
+# # Copy only built artifacts and node_modules from builder
+# COPY --from=builder --chown=node:node /app/node_modules ./node_modules
+# COPY --from=builder --chown=node:node /app/dist ./dist
+# COPY --from=builder --chown=node:node /app/package.json ./package.json
+# COPY --from=builder --chown=node:node /app/openclaw.mjs ./openclaw.mjs
+# COPY --from=builder --chown=node:node /app/ui/dist ./ui/dist
+# 
+# ENV NODE_ENV=production
+# 
+# USER node
+# 
+# HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+#     CMD node -e "require('http').request('http://127.0.0.1:18789/health', (r) => process.exit(r.statusCode === 200 ? 0 : 1)).end()" || exit 1
+# 
+# CMD ["node", "openclaw.mjs", "gateway", "--allow-unconfigured"]
+
+# Single-stage runtime (current approach - simpler, but larger image)
+ENV NODE_ENV=production
+
+# Security hardening: Run as non-root user
+# The node:22-bookworm image includes a 'node' user (uid 1000)
+# This reduces the attack surface by preventing container escape via root privileges
+USER node
+
+# Health check for production deployments
+# Verifies gateway is responsive before marking container as healthy
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+    CMD node -e "require('http').request('http://127.0.0.1:18789/health', (r) => process.exit(r.statusCode === 200 ? 0 : 1)).end()" || exit 1
+
+# Start gateway server with default config
+# Binds to loopback (127.0.0.1) by default for security
+# For container platforms requiring external health checks:
+#   1. Set OPENCLAW_GATEWAY_TOKEN or OPENCLAW_GATEWAY_PASSWORD env var
+#   2. Override CMD: ["node","openclaw.mjs","gateway","--allow-unconfigured","--bind","lan"]
+CMD ["node", "openclaw.mjs", "gateway", "--allow-unconfigured"]

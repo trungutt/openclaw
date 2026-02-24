@@ -1,0 +1,172 @@
+version: "3.8"
+
+services:
+  openclaw-gateway:
+    image: ${OPENCLAW_IMAGE:-openclaw:local}
+    pull_policy: ${DOCKER_PULL_POLICY:-missing}
+    
+    # Environment variables - prefer .env file for secrets
+    env_file:
+      - .env
+    environment:
+      HOME: /home/node
+      TERM: xterm-256color
+      NODE_ENV: production
+      # Override with .env or docker-compose.override.yml
+      OPENCLAW_GATEWAY_TOKEN: ${OPENCLAW_GATEWAY_TOKEN}
+      CLAUDE_AI_SESSION_KEY: ${CLAUDE_AI_SESSION_KEY}
+      CLAUDE_WEB_SESSION_KEY: ${CLAUDE_WEB_SESSION_KEY}
+      CLAUDE_WEB_COOKIE: ${CLAUDE_WEB_COOKIE}
+    
+    # Volume mounts - config and workspace persistence
+    volumes:
+      - ${OPENCLAW_CONFIG_DIR}:/home/node/.openclaw:rw
+      - ${OPENCLAW_WORKSPACE_DIR}:/home/node/.openclaw/workspace:rw
+    
+    # Port exposure
+    ports:
+      - "${OPENCLAW_GATEWAY_PORT:-18789}:18789"
+      - "${OPENCLAW_BRIDGE_PORT:-18790}:18790"
+    
+    # Process management
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 10s
+    
+    # Override default entrypoint
+    command:
+      - node
+      - dist/index.js
+      - gateway
+      - --bind
+      - ${OPENCLAW_GATEWAY_BIND:-lan}
+      - --port
+      - "18789"
+    
+    # Resource limits - prevent unbounded memory/CPU usage
+    deploy:
+      resources:
+        limits:
+          cpus: "${OPENCLAW_GATEWAY_CPU_LIMIT:-2.0}"
+          memory: ${OPENCLAW_GATEWAY_MEMORY_LIMIT:-2048M}
+        reservations:
+          cpus: "${OPENCLAW_GATEWAY_CPU_RESERVATION:-1.0}"
+          memory: ${OPENCLAW_GATEWAY_MEMORY_RESERVATION:-1024M}
+    
+    # Health check - ensures container is healthy
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "require('http').request({port:18789,path:'/health'}, (r) => process.exit(r.statusCode === 200 ? 0 : 1)).end()"
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
+    
+    # Logging configuration - limit log size
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "50m"
+        max-file: "5"
+        labels: "service=openclaw-gateway"
+    
+    # Network configuration
+    networks:
+      - openclaw-network
+    
+    # Security options
+    security_opt:
+      - no-new-privileges:true
+    
+    # Labels for monitoring/orchestration
+    labels:
+      com.openclaw.description: "OpenClaw Gateway - WebSocket control plane"
+      com.openclaw.version: "1.0"
+
+  openclaw-cli:
+    image: ${OPENCLAW_IMAGE:-openclaw:local}
+    pull_policy: ${DOCKER_PULL_POLICY:-missing}
+    
+    # Environment variables
+    env_file:
+      - .env
+    environment:
+      HOME: /home/node
+      TERM: xterm-256color
+      NODE_ENV: production
+      BROWSER: echo
+      # Credentials
+      OPENCLAW_GATEWAY_TOKEN: ${OPENCLAW_GATEWAY_TOKEN}
+      CLAUDE_AI_SESSION_KEY: ${CLAUDE_AI_SESSION_KEY}
+      CLAUDE_WEB_SESSION_KEY: ${CLAUDE_WEB_SESSION_KEY}
+      CLAUDE_WEB_COOKIE: ${CLAUDE_WEB_COOKIE}
+    
+    # Volume mounts
+    volumes:
+      - ${OPENCLAW_CONFIG_DIR}:/home/node/.openclaw:rw
+      - ${OPENCLAW_WORKSPACE_DIR}:/home/node/.openclaw/workspace:rw
+    
+    # Interactive mode
+    stdin_open: true
+    tty: true
+    init: true
+    
+    # Entrypoint
+    entrypoint:
+      - node
+      - dist/index.js
+    
+    # Resource limits
+    deploy:
+      resources:
+        limits:
+          cpus: "${OPENCLAW_CLI_CPU_LIMIT:-1.0}"
+          memory: ${OPENCLAW_CLI_MEMORY_LIMIT:-1024M}
+        reservations:
+          cpus: "${OPENCLAW_CLI_CPU_RESERVATION:-0.5}"
+          memory: ${OPENCLAW_CLI_MEMORY_RESERVATION:-512M}
+    
+    # No health check for CLI (interactive)
+    # Logging
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+        labels: "service=openclaw-cli"
+    
+    # Network
+    networks:
+      - openclaw-network
+    
+    # Security
+    security_opt:
+      - no-new-privileges:true
+    
+    # Labels
+    labels:
+      com.openclaw.description: "OpenClaw CLI - Interactive terminal"
+      com.openclaw.version: "1.0"
+    
+    # Depends on gateway
+    depends_on:
+      openclaw-gateway:
+        condition: service_healthy
+
+# Network definition
+networks:
+  openclaw-network:
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.name: br-openclaw
+    ipam:
+      config:
+        - subnet: 172.20.0.0/16
+
+# Volume definitions (if using named volumes)
+# volumes:
+#   openclaw-config:
+#   openclaw-workspace:

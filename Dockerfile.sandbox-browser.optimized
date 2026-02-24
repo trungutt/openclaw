@@ -1,0 +1,50 @@
+FROM debian:bookworm-slim@sha256:98f4b71de414932439ac6ac690d7060df1f27161073c5036a7553723881bffbe
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+# Consolidated package installation with single RUN instruction
+# Installs all dependencies for browser automation: Chromium, X11, VNC, and fonts
+RUN apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      bash \
+      ca-certificates \
+      chromium \
+      curl \
+      fonts-liberation \
+      fonts-noto-color-emoji \
+      git \
+      jq \
+      novnc \
+      python3 \
+      socat \
+      websockify \
+      x11vnc \
+      xvfb && \
+    apt-get clean && \
+    rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*
+
+# Copy browser entrypoint script
+COPY scripts/sandbox-browser-entrypoint.sh /usr/local/bin/openclaw-sandbox-browser
+RUN chmod +x /usr/local/bin/openclaw-sandbox-browser && \
+    # Verify script exists and is executable
+    test -x /usr/local/bin/openclaw-sandbox-browser || (echo "Script installation failed" && exit 1)
+
+# Create sandbox user for non-root execution
+# Isolates browser process from root privileges
+RUN useradd --create-home --shell /bin/bash sandbox
+
+USER sandbox
+WORKDIR /home/sandbox
+
+# Expose browser and VNC ports
+# 9222: Chrome DevTools Protocol (CDP) for browser automation
+# 5900: VNC server port (legacy)
+# 6080: NoVNC web interface for VNC access
+EXPOSE 9222 5900 6080
+
+# Health check for browser availability
+HEALTHCHECK --interval=30s --timeout=10s --start-period=10s --retries=3 \
+    CMD curl -f http://localhost:6080/ || exit 1
+
+# Start browser with entrypoint script
+CMD ["openclaw-sandbox-browser"]
